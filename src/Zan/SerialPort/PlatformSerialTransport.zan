@@ -36,7 +36,7 @@ public class PlatformSerialTransport : ISerialTransport {
                     result.Add(new SerialPortInfo(path, isUsb ? "USB Serial" : "POSIX Callout Serial", isUsb));
                 }
             }
-        } catch { }
+        } catch { /* best-effort: isolate optional callback/listener failure */ }
 #elif LINUX
         try {
             List<string> files = Directory.GetFiles("/dev");
@@ -48,7 +48,7 @@ public class PlatformSerialTransport : ISerialTransport {
                     result.Add(new SerialPortInfo(path, "Serial Port", false));
                 }
             }
-        } catch { }
+        } catch { /* best-effort: ignore non-fatal fallback/cleanup failure */ }
 #elif WINDOWS
         for (int i = 1; i <= 32; i = i + 1) {
             string name = "COM" + i.ToString();
