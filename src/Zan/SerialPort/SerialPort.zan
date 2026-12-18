@@ -6,11 +6,12 @@ using System.Threading;
 namespace Zan.SerialPort;
 
 // 跨平台串口高级客户端。
+[ThreadSafe]
 public class SerialPort : IDisposable {
-    private ISerialTransport transport;
+    private readonly ISerialTransport transport;
     private SerialPortOptions options;
     private string portName = "";
-    private bool disposed = false;
+    private AtomicInt disposed = new AtomicInt(0);
 
     public SerialPort(ISerialTransport transport = null) {
         this.transport = transport != null ? transport : new PlatformSerialTransport();
@@ -24,11 +25,11 @@ public class SerialPort : IDisposable {
 
     public string TransportName { get { return this.transport.TransportName(); } }
     public string PortName { get { return this.portName; } }
-    public bool IsOpen { get { return !this.disposed && this.transport.IsOpen(); } }
+    public bool IsOpen { get { return this.disposed.Load() == 0 && this.transport.IsOpen(); } }
     public SerialPortOptions Options { get { return this.options; } }
 
     public bool Open(string portName, SerialPortOptions options = null) {
-        if (this.disposed) {
+        if (this.disposed.Load() != 0) {
             throw new SerialException(SerialError.NotOpen, "SerialPort has been disposed.");
         }
         SerialPortOptions opts = options != null ? options : new SerialPortOptions(115200);
@@ -100,7 +101,7 @@ public class SerialPort : IDisposable {
     }
 
     public void Flush() {
-        if (!this.disposed) { this.transport.Flush(); }
+        if (this.disposed.Load() == 0) { this.transport.Flush(); }
     }
 
     public bool SetDtr(bool enabled) {
@@ -114,17 +115,16 @@ public class SerialPort : IDisposable {
     }
 
     public void Close() {
-        if (!this.disposed) { this.transport.Close(); }
+        if (this.disposed.Load() == 0) { this.transport.Close(); }
     }
 
     public void Dispose() {
-        if (this.disposed) { return; }
-        this.disposed = true;
+        if (this.disposed.Exchange(1) != 0) { return; }
         this.transport.Close();
     }
 
     private void EnsureOpen() {
-        if (this.disposed || !this.transport.IsOpen()) {
+        if (this.disposed.Load() != 0 || !this.transport.IsOpen()) {
             throw new SerialException(SerialError.NotOpen, "SerialPort is not open.");
         }
     }
