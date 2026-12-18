@@ -4,3 +4,4 @@ version = "0.1.0"
 description = "Cross-platform serial port (RS-232 / USB-TTL) communication for Zan"
 author = "Zan Standard Library Team"
 license = "MIT"
+capabilities = ["File", "Native"]
