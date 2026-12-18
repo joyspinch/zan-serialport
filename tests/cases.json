@@ -1,0 +1,7 @@
+{
+  "serial_port_core": {
+    "arc": true,
+    "out": "tests/conformance/serial_port_core.out",
+    "src": "tests/conformance/serial_port_core.zan"
+  }
+}
