@@ -88,7 +88,7 @@ public class PlatformSerialTransport : ISerialTransport {
 #else
             int flags = 2 | 0x0100 | 0x0800;
 #endif
-            int fd = NativeMemory.InvokeWithCC<int>("c", fnOpen, pathPtr, flags, 0);
+            int fd = NativeMemory.InvokeVariadic<int>(fnOpen, 2, pathPtr, flags, 0);
             Marshal.FreeHGlobal(pathPtr);
             if (fd < 0) { return false; }
 
@@ -333,17 +333,18 @@ public class PlatformSerialTransport : ISerialTransport {
         if (fnIoctl == (nint)0) { return false; }
 #if MACOS
         // macOS <sys/ttycom.h>: TIOCMGET = 0x4004746a, TIOCMSET = 0x8004746d
-        long reqGet = 0x4004746aL;
-        long reqSet = 0x8004746dL;
+        ulong reqGet = 0x4004746aUL;
+        ulong reqSet = 0x8004746dUL;
 #else
         // Linux <asm-generic/ioctls.h>: TIOCMGET = 0x5415, TIOCMSET = 0x5418
-        long reqGet = 0x5415L;
-        long reqSet = 0x5418L;
+        ulong reqGet = 0x5415UL;
+        ulong reqSet = 0x5418UL;
 #endif
         nint statusPtr = NativeMemory.Alloc(4);
         if (statusPtr == (nint)0) { return false; }
         Marshal.WriteInt32(statusPtr, 0);
-        int grc = NativeMemory.InvokeWithCC<int>("c", fnIoctl, fd, reqGet, statusPtr);
+        // POSIX ioctl(int fd, unsigned long request, ...) 第 3 参数为 C 变参，Apple Silicon arm64 必须走变参栈传递 ABI
+        int grc = NativeMemory.InvokeVariadic<int>(fnIoctl, 2, fd, reqGet, statusPtr);
         if (grc != 0) {
             NativeMemory.Free(statusPtr);
             return false;
@@ -351,7 +352,7 @@ public class PlatformSerialTransport : ISerialTransport {
         int bits = Marshal.ReadInt32(statusPtr);
         bits = enabled ? (bits | bit) : (bits & ~bit);
         Marshal.WriteInt32(statusPtr, bits);
-        int src = NativeMemory.InvokeWithCC<int>("c", fnIoctl, fd, reqSet, statusPtr);
+        int src = NativeMemory.InvokeVariadic<int>(fnIoctl, 2, fd, reqSet, statusPtr);
         NativeMemory.Free(statusPtr);
         return src == 0;
     }
