@@ -99,6 +99,22 @@ public class PlatformSerialTransport : ISerialTransport {
                 if (fnRaw != (nint)0) {
                     NativeMemory.InvokeWithCC<int>("c", fnRaw, tio);
                 }
+#if MACOS
+                // macOS arm64/x64 <termios.h>: offsetof(c_cflag)=16, sizeof(tcflag_t)=8
+                // CSIZE=0x300, CS5=0, CS6=0x100, CS7=0x200, CS8=0x300, CSTOPB=0x400, CREAD=0x800, PARENB=0x1000, PARODD=0x2000, CLOCAL=0x8000
+                long cflag = Marshal.ReadInt64(tio + 16);
+                cflag = (cflag & ~0x300L) | 0x800L | 0x8000L;
+                if (opts.DataBits == 5) { cflag = cflag | 0x0L; }
+                else if (opts.DataBits == 6) { cflag = cflag | 0x100L; }
+                else if (opts.DataBits == 7) { cflag = cflag | 0x200L; }
+                else { cflag = cflag | 0x300L; }
+                cflag = cflag & ~0x3000L;
+                if (opts.Parity == SerialParity.Odd) { cflag = cflag | 0x1000L | 0x2000L; }
+                else if (opts.Parity == SerialParity.Even) { cflag = cflag | 0x1000L; }
+                if (opts.StopBits == SerialStopBits.Two) { cflag = cflag | 0x400L; }
+                else { cflag = cflag & ~0x400L; }
+                Marshal.WriteInt64(tio + 16, cflag);
+#endif
                 if (fnSpeed != (nint)0) {
                     NativeMemory.InvokeWithCC<int>("c", fnSpeed, tio, (long)opts.BaudRate);
                 }
@@ -254,7 +270,12 @@ public class PlatformSerialTransport : ISerialTransport {
             if (libc != (nint)0) {
                 nint fnFlush = Interop.Symbol(libc, "tcflush");
                 if (fnFlush != (nint)0) {
-                    NativeMemory.InvokeWithCC<int>("c", fnFlush, this.posixFd, 2); // TCIOFLUSH
+                    // macOS <termios.h>: TCIOFLUSH = 3 (TCOFLUSH = 2); Linux: TCIOFLUSH = 2
+#if MACOS
+                    NativeMemory.InvokeWithCC<int>("c", fnFlush, this.posixFd, 3);
+#else
+                    NativeMemory.InvokeWithCC<int>("c", fnFlush, this.posixFd, 2);
+#endif
                 }
             }
 #elif WINDOWS
@@ -274,8 +295,10 @@ public class PlatformSerialTransport : ISerialTransport {
             if (!this.open) { return false; }
 #if WINDOWS
             return PlatformSerialTransport.WinEscapeComm(this.winHandle, enabled ? 5 : 6);
+#elif MACOS || (LINUX && !ANDROID && !OHOS)
+            return PlatformSerialTransport.PosixSetModemBit(this.posixFd, 0x2, enabled); // TIOCM_DTR
 #else
-            return true;
+            return false;
 #endif
         }
     }
@@ -285,8 +308,10 @@ public class PlatformSerialTransport : ISerialTransport {
             if (!this.open) { return false; }
 #if WINDOWS
             return PlatformSerialTransport.WinEscapeComm(this.winHandle, enabled ? 3 : 4);
+#elif MACOS || (LINUX && !ANDROID && !OHOS)
+            return PlatformSerialTransport.PosixSetModemBit(this.posixFd, 0x4, enabled); // TIOCM_RTS
 #else
-            return true;
+            return false;
 #endif
         }
     }
@@ -298,6 +323,37 @@ public class PlatformSerialTransport : ISerialTransport {
 #else
         return "libc.so.6";
 #endif
+    }
+
+    private static bool PosixSetModemBit(int fd, int bit, bool enabled) {
+        if (fd < 0) { return false; }
+        nint libc = Interop.Load(PlatformSerialTransport.LibcName());
+        if (libc == (nint)0) { return false; }
+        nint fnIoctl = Interop.Symbol(libc, "ioctl");
+        if (fnIoctl == (nint)0) { return false; }
+#if MACOS
+        // macOS <sys/ttycom.h>: TIOCMGET = 0x4004746a, TIOCMSET = 0x8004746d
+        long reqGet = 0x4004746aL;
+        long reqSet = 0x8004746dL;
+#else
+        // Linux <asm-generic/ioctls.h>: TIOCMGET = 0x5415, TIOCMSET = 0x5418
+        long reqGet = 0x5415L;
+        long reqSet = 0x5418L;
+#endif
+        nint statusPtr = NativeMemory.Alloc(4);
+        if (statusPtr == (nint)0) { return false; }
+        Marshal.WriteInt32(statusPtr, 0);
+        int grc = NativeMemory.InvokeWithCC<int>("c", fnIoctl, fd, reqGet, statusPtr);
+        if (grc != 0) {
+            NativeMemory.Free(statusPtr);
+            return false;
+        }
+        int bits = Marshal.ReadInt32(statusPtr);
+        bits = enabled ? (bits | bit) : (bits & ~bit);
+        Marshal.WriteInt32(statusPtr, bits);
+        int src = NativeMemory.InvokeWithCC<int>("c", fnIoctl, fd, reqSet, statusPtr);
+        NativeMemory.Free(statusPtr);
+        return src == 0;
     }
 #endif
 
