@@ -164,6 +164,7 @@ public class SerialPort : IDisposable {
             nint libc = Interop.Load(SerialPort.LibcName());
             if (libc == (nint)0) { return false; }
             nint fnOpen = Interop.Symbol(libc, "open");
+            nint fnClose = Interop.Symbol(libc, "close");
             nint fnTcGet = Interop.Symbol(libc, "tcgetattr");
             nint fnTcSet = Interop.Symbol(libc, "tcsetattr");
             nint fnRaw = Interop.Symbol(libc, "cfmakeraw");
@@ -171,47 +172,62 @@ public class SerialPort : IDisposable {
             if (fnOpen == (nint)0 || fnTcGet == (nint)0 || fnTcSet == (nint)0) { return false; }
 
             nint pathPtr = Marshal.StringToHGlobalUtf8(portName);
+            if (pathPtr == (nint)0) { return false; }
 #if MACOS
             int flags = 2 | 0x20000 | 0x0004;
 #else
             int flags = 2 | 0x0100 | 0x0800;
 #endif
-            int fd = NativeMemory.InvokeVariadic<int>(fnOpen, 2, pathPtr, flags, 0);
-            Marshal.FreeHGlobal(pathPtr);
+            int fd = -1;
+            try {
+                fd = NativeMemory.InvokeVariadic<int>(fnOpen, 2, pathPtr, flags, 0);
+            } finally {
+                Marshal.FreeHGlobal(pathPtr);
+            }
             if (fd < 0) { return false; }
 
-            nint tio = NativeMemory.Alloc(128);
-            NativeMemory.Fill(tio, 0, 128);
-            int grc = NativeMemory.InvokeWithCC<int>("c", fnTcGet, fd, tio);
-            if (grc == 0) {
-                if (fnRaw != (nint)0) {
-                    NativeMemory.InvokeWithCC<int>("c", fnRaw, tio);
-                }
+            bool adopted = false;
+            nint tio = (nint)0;
+            try {
+                tio = NativeMemory.Alloc(128);
+                if (tio == (nint)0) { return false; }
+                NativeMemory.Fill(tio, 0, 128);
+                int grc = NativeMemory.InvokeWithCC<int>("c", fnTcGet, fd, tio);
+                if (grc == 0) {
+                    if (fnRaw != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", fnRaw, tio);
+                    }
 #if MACOS
-                long cflag = Marshal.ReadInt64(tio + 16);
-                cflag = (cflag & ~0x300L) | 0x800L | 0x8000L;
-                if (opts.DataBits == 5) { cflag = cflag | 0x0L; }
-                else if (opts.DataBits == 6) { cflag = cflag | 0x100L; }
-                else if (opts.DataBits == 7) { cflag = cflag | 0x200L; }
-                else { cflag = cflag | 0x300L; }
-                cflag = cflag & ~0x3000L;
-                if (opts.Parity == SerialParity.Odd) { cflag = cflag | 0x1000L | 0x2000L; }
-                else if (opts.Parity == SerialParity.Even) { cflag = cflag | 0x1000L; }
-                if (opts.StopBits == SerialStopBits.Two) { cflag = cflag | 0x400L; }
-                else { cflag = cflag & ~0x400L; }
-                Marshal.WriteInt64(tio + 16, cflag);
+                    long cflag = Marshal.ReadInt64(tio + 16);
+                    cflag = (cflag & ~0x300L) | 0x800L | 0x8000L;
+                    if (opts.DataBits == 5) { cflag = cflag | 0x0L; }
+                    else if (opts.DataBits == 6) { cflag = cflag | 0x100L; }
+                    else if (opts.DataBits == 7) { cflag = cflag | 0x200L; }
+                    else { cflag = cflag | 0x300L; }
+                    cflag = cflag & ~0x3000L;
+                    if (opts.Parity == SerialParity.Odd) { cflag = cflag | 0x1000L | 0x2000L; }
+                    else if (opts.Parity == SerialParity.Even) { cflag = cflag | 0x1000L; }
+                    if (opts.StopBits == SerialStopBits.Two) { cflag = cflag | 0x400L; }
+                    else { cflag = cflag & ~0x400L; }
+                    Marshal.WriteInt64(tio + 16, cflag);
 #endif
-                if (fnSpeed != (nint)0) {
-                    NativeMemory.InvokeWithCC<int>("c", fnSpeed, tio, (long)opts.BaudRate);
+                    if (fnSpeed != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", fnSpeed, tio, (long)opts.BaudRate);
+                    }
+                    NativeMemory.InvokeWithCC<int>("c", fnTcSet, fd, 0, tio);
                 }
-                NativeMemory.InvokeWithCC<int>("c", fnTcSet, fd, 0, tio);
+                this.posixFd = fd;
+                this.open = true;
+                this.portName = portName;
+                this.options = opts;
+                adopted = true;
+                return true;
+            } finally {
+                if (tio != (nint)0) { NativeMemory.Free(tio); }
+                if (!adopted && fnClose != (nint)0) {
+                    NativeMemory.InvokeWithCC<int>("c", fnClose, fd);
+                }
             }
-            NativeMemory.Free(tio);
-            this.posixFd = fd;
-            this.open = true;
-            this.portName = portName;
-            this.options = opts;
-            return true;
 #elif WINDOWS
             nint k32 = Interop.Load("kernel32.dll");
             if (k32 == (nint)0) { return false; }
@@ -219,8 +235,13 @@ public class SerialPort : IDisposable {
             if (fnCreate == (nint)0) { return false; }
             string fullPath = portName.StartsWith("\\\\.\\") ? portName : ("\\\\.\\" + portName);
             nint p = Marshal.StringToHGlobalUtf8(fullPath);
-            nint h = NativeMemory.InvokeWithCC<nint>("c", fnCreate, p, unchecked((int)0xC0000000), 0, (nint)0, 3, 0, (nint)0);
-            Marshal.FreeHGlobal(p);
+            if (p == (nint)0) { return false; }
+            nint h = (nint)0;
+            try {
+                h = NativeMemory.InvokeWithCC<nint>("c", fnCreate, p, unchecked((int)0xC0000000), 0, (nint)0, 3, 0, (nint)0);
+            } finally {
+                Marshal.FreeHGlobal(p);
+            }
             if (h == (nint)0 || h == (nint)(-1)) { return false; }
             this.winHandle = h;
             this.open = true;
@@ -255,10 +276,14 @@ public class SerialPort : IDisposable {
             nint fnWrite = Interop.Symbol(libc, "write");
             if (fnWrite == (nint)0) { return 0; }
             nint buf = NativeMemory.Alloc(len);
-            NativeMemory.Copy(buf, (nint)data + offset, len);
-            long wrote = NativeMemory.InvokeWithCC<long>("c", fnWrite, this.posixFd, buf, (long)len);
-            NativeMemory.Free(buf);
-            return wrote > 0 ? (int)wrote : 0;
+            if (buf == (nint)0) { return 0; }
+            try {
+                NativeMemory.Copy(buf, (nint)data + offset, len);
+                long wrote = NativeMemory.InvokeWithCC<long>("c", fnWrite, this.posixFd, buf, (long)len);
+                return wrote > 0 ? (int)wrote : 0;
+            } finally {
+                NativeMemory.Free(buf);
+            }
 #elif WINDOWS
             nint k32 = Interop.Load("kernel32.dll");
             if (k32 == (nint)0) { return 0; }
@@ -266,13 +291,20 @@ public class SerialPort : IDisposable {
             if (fnWrite == (nint)0) { return 0; }
             nint buf = NativeMemory.Alloc(len);
             nint outLen = NativeMemory.Alloc(4);
-            Marshal.WriteInt32(outLen, 0);
-            NativeMemory.Copy(buf, (nint)data + offset, len);
-            int ok = NativeMemory.InvokeWithCC<int>("c", fnWrite, this.winHandle, buf, len, outLen, (nint)0);
-            int wrote = ok != 0 ? Marshal.ReadInt32(outLen) : 0;
-            NativeMemory.Free(outLen);
-            NativeMemory.Free(buf);
-            return wrote;
+            if (buf == (nint)0 || outLen == (nint)0) {
+                if (outLen != (nint)0) { NativeMemory.Free(outLen); }
+                if (buf != (nint)0) { NativeMemory.Free(buf); }
+                return 0;
+            }
+            try {
+                Marshal.WriteInt32(outLen, 0);
+                NativeMemory.Copy(buf, (nint)data + offset, len);
+                int ok = NativeMemory.InvokeWithCC<int>("c", fnWrite, this.winHandle, buf, len, outLen, (nint)0);
+                return ok != 0 ? Marshal.ReadInt32(outLen) : 0;
+            } finally {
+                NativeMemory.Free(outLen);
+                NativeMemory.Free(buf);
+            }
 #else
             return 0;
 #endif
@@ -320,20 +352,30 @@ public class SerialPort : IDisposable {
             if (fnRead == (nint)0) { return 0; }
             if (fnPoll != (nint)0 && to > 0) {
                 nint pfd = NativeMemory.Alloc(8);
-                Marshal.WriteInt32(pfd, this.posixFd);
-                Marshal.WriteInt16(pfd + 4, (short)1);
-                Marshal.WriteInt16(pfd + 6, (short)0);
-                int prc = NativeMemory.InvokeWithCC<int>("c", fnPoll, pfd, 1, to);
-                NativeMemory.Free(pfd);
+                if (pfd == (nint)0) { return 0; }
+                int prc = 0;
+                try {
+                    Marshal.WriteInt32(pfd, this.posixFd);
+                    Marshal.WriteInt16(pfd + 4, (short)1);
+                    Marshal.WriteInt16(pfd + 6, (short)0);
+                    prc = NativeMemory.InvokeWithCC<int>("c", fnPoll, pfd, 1, to);
+                } finally {
+                    NativeMemory.Free(pfd);
+                }
                 if (prc <= 0) { return 0; }
             }
             nint buf = NativeMemory.Alloc(len);
-            long got = NativeMemory.InvokeWithCC<long>("c", fnRead, this.posixFd, buf, (long)len);
-            if (got > 0) {
-                NativeMemory.Copy((nint)buffer + offset, buf, (int)got);
+            if (buf == (nint)0) { return 0; }
+            try {
+                long got = NativeMemory.InvokeWithCC<long>("c", fnRead, this.posixFd, buf, (long)len);
+                if (got > (long)len) { got = (long)len; }
+                if (got > 0) {
+                    NativeMemory.Copy((nint)buffer + offset, buf, (int)got);
+                }
+                return got > 0 ? (int)got : 0;
+            } finally {
+                NativeMemory.Free(buf);
             }
-            NativeMemory.Free(buf);
-            return got > 0 ? (int)got : 0;
 #elif WINDOWS
             nint k32 = Interop.Load("kernel32.dll");
             if (k32 == (nint)0) { return 0; }
@@ -341,15 +383,24 @@ public class SerialPort : IDisposable {
             if (fnRead == (nint)0) { return 0; }
             nint buf = NativeMemory.Alloc(len);
             nint outLen = NativeMemory.Alloc(4);
-            Marshal.WriteInt32(outLen, 0);
-            int ok = NativeMemory.InvokeWithCC<int>("c", fnRead, this.winHandle, buf, len, outLen, (nint)0);
-            int got = ok != 0 ? Marshal.ReadInt32(outLen) : 0;
-            if (got > 0) {
-                NativeMemory.Copy((nint)buffer + offset, buf, got);
+            if (buf == (nint)0 || outLen == (nint)0) {
+                if (outLen != (nint)0) { NativeMemory.Free(outLen); }
+                if (buf != (nint)0) { NativeMemory.Free(buf); }
+                return 0;
             }
-            NativeMemory.Free(outLen);
-            NativeMemory.Free(buf);
-            return got;
+            try {
+                Marshal.WriteInt32(outLen, 0);
+                int ok = NativeMemory.InvokeWithCC<int>("c", fnRead, this.winHandle, buf, len, outLen, (nint)0);
+                int got = ok != 0 ? Marshal.ReadInt32(outLen) : 0;
+                if (got > len) { got = len; }
+                if (got > 0) {
+                    NativeMemory.Copy((nint)buffer + offset, buf, got);
+                }
+                return got > 0 ? got : 0;
+            } finally {
+                NativeMemory.Free(outLen);
+                NativeMemory.Free(buf);
+            }
 #else
             return 0;
 #endif
@@ -523,18 +574,18 @@ public class SerialPort : IDisposable {
 #endif
         nint statusPtr = NativeMemory.Alloc(4);
         if (statusPtr == (nint)0) { return false; }
-        Marshal.WriteInt32(statusPtr, 0);
-        int grc = NativeMemory.InvokeVariadic<int>(fnIoctl, 2, fd, reqGet, statusPtr);
-        if (grc != 0) {
+        try {
+            Marshal.WriteInt32(statusPtr, 0);
+            int grc = NativeMemory.InvokeVariadic<int>(fnIoctl, 2, fd, reqGet, statusPtr);
+            if (grc != 0) { return false; }
+            int bits = Marshal.ReadInt32(statusPtr);
+            bits = enabled ? (bits | bit) : (bits & ~bit);
+            Marshal.WriteInt32(statusPtr, bits);
+            int src = NativeMemory.InvokeVariadic<int>(fnIoctl, 2, fd, reqSet, statusPtr);
+            return src == 0;
+        } finally {
             NativeMemory.Free(statusPtr);
-            return false;
         }
-        int bits = Marshal.ReadInt32(statusPtr);
-        bits = enabled ? (bits | bit) : (bits & ~bit);
-        Marshal.WriteInt32(statusPtr, bits);
-        int src = NativeMemory.InvokeVariadic<int>(fnIoctl, 2, fd, reqSet, statusPtr);
-        NativeMemory.Free(statusPtr);
-        return src == 0;
     }
 #endif
 
@@ -546,10 +597,18 @@ public class SerialPort : IDisposable {
         if (fnQuery == (nint)0) { return false; }
         nint namePtr = Marshal.StringToHGlobalUtf8(comName);
         nint targetBuf = NativeMemory.Alloc(256);
-        int rc = NativeMemory.InvokeWithCC<int>("c", fnQuery, namePtr, targetBuf, 256);
-        NativeMemory.Free(targetBuf);
-        Marshal.FreeHGlobal(namePtr);
-        return rc > 0;
+        if (namePtr == (nint)0 || targetBuf == (nint)0) {
+            if (targetBuf != (nint)0) { NativeMemory.Free(targetBuf); }
+            if (namePtr != (nint)0) { Marshal.FreeHGlobal(namePtr); }
+            return false;
+        }
+        try {
+            int rc = NativeMemory.InvokeWithCC<int>("c", fnQuery, namePtr, targetBuf, 256);
+            return rc > 0;
+        } finally {
+            NativeMemory.Free(targetBuf);
+            Marshal.FreeHGlobal(namePtr);
+        }
     }
 
     private static bool WinEscapeComm(nint handle, int func) {
