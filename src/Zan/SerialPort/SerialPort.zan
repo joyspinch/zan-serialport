@@ -34,6 +34,9 @@ public class SerialPort : IDisposable {
         this.simulated = simulated;
         this.loopback = loopback;
         this.options = new SerialPortOptions(115200);
+        this.simPorts = new List<SerialPortInfo>();
+        this.simRxBuf = new List<byte>();
+        this.simTxLog = new List<byte>();
         if (simulated) {
             this.simPorts = new List<SerialPortInfo>();
             this.simPorts.Add(new SerialPortInfo("/dev/cu.mock-usb0", "Mock USB-TTL", true));
